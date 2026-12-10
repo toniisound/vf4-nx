@@ -1,0 +1,191 @@
+--- a/runtime/cpu/sh4rt.h
++++ b/runtime/cpu/sh4rt.h
+@@ -355,8 +355,16 @@
+ 
+ #define FP_KEEP (~FPSCR_CAUSE)
+ #define FP_I_BITS (FPC_I | (FPC_I >> 10))
++#if defined(__aarch64__)                /* vf4-nx: compat/xmmintrin.h's pieces, without the rest of MXCSR */
++#define FP_MODE() vf4nx_fp_mode(rt_fp_mx)
++#define FP_CLEAR() do { FP_MODE(); vf4nx_fp_clear(); } while (0)
++#define FP_FLAGS() vf4nx_fp_flags()
++#define RT_FP_SOFT 1
++#else
+ #define FP_CLEAR() _mm_setcsr(rt_fp_mx)
+ #define FP_FLAGS() _mm_getcsr()
++#define RT_FP_SOFT 0
++#endif
+ /* keeps the compiler from moving an operation across the MXCSR load before
+  * it or the read after it */
+ #if defined(__aarch64__)                /* vf4-nx: an FP/SIMD register on AArch64 */
+@@ -404,6 +412,80 @@
+ 
+ enum { FA_ADD, FA_SUB, FA_MUL, FA_DIV, FA_SQRT };
+ 
++/* vf4-nx (speed): on AArch64 reading FPSR after each instruction waits for
++ * the FPU and costs more than the instruction. Where the operands and the
++ * result are ordinary, the flags are worked out instead, exactly: the only
++ * one possible then is inexact, and double precision tells it (a product
++ * of two floats is exact in a double, so is a sum whose exponents are 28 or
++ * less apart). Anything else (a denormal, infinity or NaN in or out, a
++ * result near either end of the range, a zero that may be an underflow, a
++ * division by zero) is done again the old way, so the special cases get the
++ * hardware's flags as before. */
++RT_INLINE int fps_in(u32 u) { return ((u >> 23) & 0xff) - 1u < 254u || !(u << 1); }   /* zero or normal */
++RT_INLINE int fps_out(u32 u) { return ((u >> 23) & 0xff) - 2u < 252u; }               /* exponents 2..253 */
++#define FPS_REDO (~0u)
++
++RT_INLINE float fp_op_s(int kind, float av, float bv)
++{
++    switch (kind) {
++    case FA_ADD: return av + bv;
++    case FA_SUB: return av - bv;
++    case FA_MUL: return av * bv;
++    case FA_DIV: return av / bv;
++    default: return __builtin_sqrtf(av);
++    }
++}
++
++/* MXCSR's flags for rv = av (kind) bv, or FPS_REDO */
++RT_INLINE u32 fps_flags(int kind, u32 au, u32 bu, float av, float bv, float rv)
++{
++    fpreg r;
++    r.f = rv;
++    if (!fps_in(au) || (kind != FA_SQRT && !fps_in(bu)))
++        return FPS_REDO;
++    int ix;
++    switch (kind) {
++    case FA_MUL:
++        if (!fps_out(r.u))
++            return (!(r.u << 1) && (!(au << 1) || !(bu << 1))) ? 0 : FPS_REDO;
++        ix = (double)rv != (double)av * (double)bv;
++        break;
++    case FA_ADD:
++    case FA_SUB: {
++        if (!fps_out(r.u))
++            return (!(r.u << 1) && (kind == FA_ADD ? av == -bv : av == bv)) ? 0 : FPS_REDO;
++        if (!(au << 1) || !(bu << 1)) {
++            ix = 0;
++            break;
++        }
++        int d = (int)((au >> 23) & 0xff) - (int)((bu >> 23) & 0xff);
++        if (d > 28 || d < -28) {
++            ix = 1;                      /* the smaller is under half an ulp of the result */
++            break;
++        }
++        ix = (double)rv != (kind == FA_ADD ? (double)av + (double)bv : (double)av - (double)bv);
++        break;
++    }
++    case FA_DIV:
++        if (!(bu << 1))
++            return FPS_REDO;
++        if (!(au << 1))
++            return 0;
++        if (!fps_out(r.u))
++            return FPS_REDO;
++        ix = (double)rv * (double)bv != (double)av;
++        break;
++    default:                             /* sqrt */
++        if (!(au << 1))
++            return 0;
++        if ((au >> 31) || !fps_out(r.u))
++            return FPS_REDO;
++        ix = (double)rv * (double)rv != (double)av;
++        break;
++    }
++    return ix ? 0x20u : 0u;
++}
++
+ RT_INLINE void fp_arith_s(sh4 *c, int n, int m, int kind, u32 at)
+ {
+     fpreg a = c->fr[n], b, r;
+@@ -412,17 +494,21 @@
+     if (kind != FA_SQRT)
+         b = c->fr[m];
+     bv = b.f;
+-    FP_CLEAR();
++    u32 x = FPS_REDO;
++#if RT_FP_SOFT
++    FP_MODE();
+     FP_HERE(av);
+-    switch (kind) {
+-    case FA_ADD: rv = av + bv; break;
+-    case FA_SUB: rv = av - bv; break;
+-    case FA_MUL: rv = av * bv; break;
+-    case FA_DIV: rv = av / bv; break;
+-    default: rv = __builtin_sqrtf(av); break;
+-    }
++    rv = fp_op_s(kind, av, bv);
+     FP_HERE(rv);
+-    u32 x = FP_FLAGS();
++    x = fps_flags(kind, a.u, b.u, av, bv, rv);
++#endif
++    if (!RT_FP_SOFT || RT_UNLIKELY(x == FPS_REDO)) {
++        FP_CLEAR();
++        FP_HERE(av);
++        rv = fp_op_s(kind, av, bv);
++        FP_HERE(rv);
++        x = FP_FLAGS();
++    }
+     r.f = rv;
+     if (RT_UNLIKELY((x & 0x1f) | ((r.u & 0x7f800000u) == 0x7f800000u))) {
+         if (rt_fp_special_s(c, x, &r, a.u, b.u, 0, at))
+@@ -494,11 +580,34 @@
+ {
+     fpreg f0 = c->fr[0], fm = c->fr[m], fn = c->fr[n], r;
+     float v0 = f0.f, rv;
+-    FP_CLEAR();
+-    FP_HERE(v0);
+-    rv = fmaf(v0, fm.f, fn.f);
+-    FP_HERE(rv);
+-    u32 x = FP_FLAGS();
++    u32 x = FPS_REDO;
++#if RT_FP_SOFT
++    /* vf4-nx: as fps_flags; the sum's error by TwoSum (round to nearest
++     * only), the product being exact in a double */
++    if (RT_LIKELY(!(rt_fp_mx & 0x6000) && fps_in(f0.u) && fps_in(fm.u) && fps_in(fn.u))) {
++        FP_MODE();
++        FP_HERE(v0);
++        rv = fmaf(v0, fm.f, fn.f);
++        FP_HERE(rv);
++        double p = (double)v0 * (double)fm.f, q = (double)fn.f;
++        double sum = p + q, t = sum - p, e = (p - (sum - t)) + (q - t);
++        fpreg o;
++        o.f = rv;
++        if (e == 0) {
++            if (fps_out(o.u))
++                x = (double)rv != sum ? 0x20u : 0u;
++            else if (sum == 0)
++                x = 0;
++        }
++    }
++#endif
++    if (!RT_FP_SOFT || RT_UNLIKELY(x == FPS_REDO)) {
++        FP_CLEAR();
++        FP_HERE(v0);
++        rv = fmaf(v0, fm.f, fn.f);
++        FP_HERE(rv);
++        x = FP_FLAGS();
++    }
+     r.f = rv;
+     if (RT_UNLIKELY((x & 0x1f) | ((r.u & 0x7f800000u) == 0x7f800000u))) {
+         if (rt_fp_special_s(c, x, &r, f0.u, fm.u, fn.u, at))
+@@ -517,11 +626,19 @@
+         c->fpscr &= FP_KEEP;
+     } else {
+         float rv;
++#if RT_FP_SOFT
++        FP_MODE();                       /* vf4-nx: inexact is the only flag a conversion can raise */
++        __asm__ volatile("" : "+r"(iv));
++        rv = (float)iv;
++        FP_HERE(rv);
++        u32 x = (double)rv != (double)iv ? 0x20u : 0u;
++#else
+         FP_CLEAR();
+         __asm__ volatile("" : "+r"(iv));
+         rv = (float)iv;
+         FP_HERE(rv);
+         u32 x = FP_FLAGS();
++#endif
+         c->fpscr = (c->fpscr & FP_KEEP) | (((x >> 5) & 1) * FP_I_BITS);
+         if (RT_UNLIKELY(c->fpscr & FPSCR_ENABLE & (FPC_I >> 5)) && (x & 0x20) && fp_raise(c, FPC_I, at))
+             return;

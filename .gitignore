@@ -1,0 +1,9 @@
+build/
+upstream/
+romfs/shaders/
+dist/
+*.nro
+*.elf
+*.nacp
+sd/
+tools/local.sh

@@ -1,0 +1,164 @@
+diff --git a/runtime/cpu/sh4rt.h b/runtime/cpu/sh4rt.h
+index d21a749..5c99cbf 100644
+--- a/runtime/cpu/sh4rt.h
++++ b/runtime/cpu/sh4rt.h
+@@ -359,7 +359,11 @@ RT_INLINE void op_pref(sh4 *c, u64 atk, int n)
+ #define FP_FLAGS() _mm_getcsr()
+ /* keeps the compiler from moving an operation across the MXCSR load before
+  * it or the read after it */
++#if defined(__aarch64__)                /* vf4-nx: an FP/SIMD register on AArch64 */
++#define FP_HERE(v) __asm__ volatile("" : "+w"(v))
++#else
+ #define FP_HERE(v) __asm__ volatile("" : "+x"(v))
++#endif
+ 
+ RT_INLINE u64 rt_get_dr(sh4 *c, int n) { return ((u64)c->fr[n & 14].u << 32) | c->fr[(n & 14) + 1].u; }
+ RT_INLINE void rt_set_dr(sh4 *c, int n, u64 v) { c->fr[n & 14].u = (u32)(v >> 32); c->fr[(n & 14) + 1].u = (u32)v; }
+diff --git a/runtime/host/dimm_image.c b/runtime/host/dimm_image.c
+index 6d69d67..e377063 100644
+--- a/runtime/host/dimm_image.c
++++ b/runtime/host/dimm_image.c
+@@ -133,7 +133,9 @@ static void *work(void *arg)
+ 
+ static int cpus(void)
+ {
+-#ifdef _WIN32
++#if defined(__SWITCH__)
++    return 3;
++#elif defined(_WIN32)
+     SYSTEM_INFO si;
+     GetSystemInfo(&si);
+     return (int)si.dwNumberOfProcessors;
+diff --git a/runtime/machine/hw_cart.c b/runtime/machine/hw_cart.c
+index de45bf8..fdbb9ef 100644
+--- a/runtime/machine/hw_cart.c
++++ b/runtime/machine/hw_cart.c
+@@ -29,7 +29,9 @@
+ 
+ #include <errno.h>
+ #include <string.h>
+-#ifdef _WIN32                          /* recomp: Windows, docs/design.md section 14 */
++#if defined(__SWITCH__)
++/* vf4-nx: the image always comes from memory (hw_cart_init_memory) */
++#elif defined(_WIN32)                  /* recomp: Windows, docs/design.md section 14 */
+ #include <windows.h>
+ #else
+ #include <fcntl.h>
+@@ -175,7 +177,10 @@ int hw_cart_init(const char *path)
+     event_register(dma_end_event, "cartridge DMA end");
+     image = NULL;
+     image_size = 0;
+-#ifdef _WIN32
++#if defined(__SWITCH__)
++    fprintf(stderr, "vf4-nx: the DIMM image is not read from a file here: %s\n", path);
++    return -1;
++#elif defined(_WIN32)
+     /* recomp: a copy-on-write view of the file, as the private mmap below */
+     wchar_t wpath[1024];
+     if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024)) {
+diff --git a/runtime/machine/mem.c b/runtime/machine/mem.c
+index 47b44eb..4e62ded 100644
+--- a/runtime/machine/mem.c
++++ b/runtime/machine/mem.c
+@@ -8,7 +8,9 @@
+ #include <stdlib.h>          /* recomp: mem_track tables */
+ #include <stdio.h>
+ #include <string.h>
+-#ifdef _WIN32                          /* recomp: Windows, docs/design.md section 14 */
++#if defined(__SWITCH__)                /* vf4-nx: no mmap; flat allocations as on Windows */
++#include <malloc.h>
++#elif defined(_WIN32)                  /* recomp: Windows, docs/design.md section 14 */
+ #include <windows.h>
+ #else
+ #include <sys/mman.h>
+@@ -229,7 +231,7 @@ int mem_init(void)
+     return 0;
+ }
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__SWITCH__)
+ /* recomp: on Windows an area is one allocation with a spare 64 KiB after it
+  * (the guard), at whatever address the host gives; the mirrors and aliases
+  * are in the page table only, which is all the interpreter and the
+@@ -267,7 +269,7 @@ static u8 *map_at(int fd, u32 addr, u32 size)
+  * there the bytes that spill over go nowhere, and the harness lives. */
+ static void guard_after(u8 *end)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__SWITCH__)
+     (void)end;                          /* recomp: allocated with the area */
+ #else
+     void *p = mmap(end, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+@@ -291,7 +293,16 @@ int mem_add_ram(const char *name, u32 phys, u32 size)
+     a->name = name;
+     a->phys = phys;
+     a->size = size;
+-#ifdef _WIN32
++#if defined(__SWITCH__)
++    /* vf4-nx: one zeroed allocation, the guard included */
++    a->fd = -1;
++    a->host = memalign(0x10000, (size_t)size + 0x10000);
++    if (!a->host) {
++        fprintf(stderr, "mem: cannot make %s (%u bytes): out of memory (run from title takeover)\n", name, size);
++        return -1;
++    }
++    memset(a->host, 0, (size_t)size + 0x10000);
++#elif defined(_WIN32)
+     /* recomp: one allocation, the guard included */
+     a->fd = -1;
+     a->host = VirtualAlloc(NULL, (SIZE_T)size + 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+diff --git a/runtime/machine/sh4.c b/runtime/machine/sh4.c
+index 2262166..0c60c2d 100644
+--- a/runtime/machine/sh4.c
++++ b/runtime/machine/sh4.c
+@@ -219,7 +219,11 @@ static inline u32 host_cause(u32 x)
+ 
+ /* makes the optimizer treat a value as changed here, so that an operation
+  * on it cannot be moved across the MXCSR load before it or the read after */
++#if defined(__aarch64__)                /* vf4-nx: an FP/SIMD register on AArch64 */
++#define FP_HERE(v) __asm__ volatile("" : "+w"(v))
++#else
+ #define FP_HERE(v) __asm__ volatile("" : "+x"(v))
++#endif
+ 
+ static void fp_trap(sh4 *c)
+ {
+diff --git a/runtime/machine/view.c b/runtime/machine/view.c
+index a7ee13f..a8037ac 100644
+--- a/runtime/machine/view.c
++++ b/runtime/machine/view.c
+@@ -179,9 +179,23 @@ static void pool_work(void)
+     }
+ }
+ 
++#if defined(__SWITCH__)
++/* vf4-nx: libnx puts every pthread on the process's default core (0); each
++ * worker goes to a core of its own, away from the machine's thread (core 1) */
++extern unsigned svcSetThreadCoreMask(unsigned handle, int preferred_core, unsigned affinity_mask);
++#endif
++
+ static void *pool_main(void *arg)
+ {
+     (void)arg;
++#if defined(__SWITCH__)
++    {
++        static const int cores[] = { 2, 0 };
++        static int next_core;
++        int c = cores[__sync_fetch_and_add(&next_core, 1) % 2];
++        svcSetThreadCoreMask(0xFFFF8000u, c, 1u << c);
++    }
++#endif
+     pthread_mutex_lock(&pool.mu);
+     for (;;) {
+         while (pool.tickets == 0)
+@@ -204,7 +218,9 @@ static void pool_run(void (*fn)(int, void *), int items, void *arg)
+     if (items <= 0)
+         return;
+     if (!pool.made) {
+-#ifdef _WIN32
++#if defined(__SWITCH__)
++        long cpus = 3;                                  /* vf4-nx: cores 0-2 for the application */
++#elif defined(_WIN32)
+         long cpus = pthread_num_processors_np();       /* recomp: Windows (winpthreads) */
+ #else
+         long cpus = sysconf(_SC_NPROCESSORS_ONLN);
