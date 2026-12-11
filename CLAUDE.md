@@ -208,6 +208,52 @@ switch/src/d3d_backend_gl.cpp: quickMenu*, stepDynamicResolution)
   menú forzado abierto). Carpeta SD `Escritorio\vf4-nx-0.3.1-SD`, paquete
   `../vf4-nx-0.3.1.tar.gz`. Pendiente: consola (tiempos de GPU reales, alpha test de 0.3.0).
 
+## v0.3.2 (2026-12-10): el fallo de GPU en consola era uam (dual issue), no el discard
+- Consola con 0.3.1: **mismo fallo** que 0.2.x (canal en error en el primer frame de escena, vblank 539):
+  el arreglo del alpha test nunca fue la causa (los STEP solo movían el código de sitio).
+- Desensamblado con envydis (envytools compilado a mano: `gcc -Iinclude envydis/*.c util/*.c easm/*.c`,
+  `envydis -m gm107 -i -w x.raw`; `uam -r x.raw` saca el código sin SPH): el uam de devkitPro emparejaba
+  ~90 instrucciones para dual issue (stall 0); la primera pareja era la `ipa constant` de **v_state**, el
+  índice de las cargas `ldg` de `st[]`. En consola una ipa/tex emitida segunda en pareja puede dar un
+  registro viejo (descubierto en gtav-nx) => dirección basura => fallo de MMU => canal en error. Eden no lo emula.
+- Arreglo: uam de renut_nx_ultimate_base + `tools/uam_dfdy.patch` (como gtav-nx). `tools/build_uam.sh`
+  lo compila en `build/uam/b/uam` y el Makefile lo prefiere (o `UAM=...`; con el de devkitPro avisa).
+  Esta build se hizo con `UAM=~/proyectos/gtav-nx/build/uam-renut/b/uam`. Sin parejas (solo el relleno tras exit).
+- Bug de uam (los dos): `fu.fog[i >> 2][i & 3u]` hace `and -16` a la dirección y siempre lee `.x`.
+  scene_fsh coge el uvec4 y elige el componente con ternarios. **No indexar componentes de un vector de UBO
+  con índice dinámico.**
+- Eden: hashes = referencia (vb600, 3600, 4200); GPU 4301 vs CPU 4302: 0,23/255, 58 píxeles >48 (antes 0,28/98).
+  Carpeta SD `Escritorio\vf4-nx-0.3.2-SD` (settings `fps=1`), paquete `../vf4-nx-0.3.2.tar.gz`.
+  Pendiente: consola.
+
+## v0.4.0 (2026-12-10): optimización del hilo máquina (consola 0.3.2: 28 ms/frame en la demo, OC máximo)
+- Consola 0.3.2: funciona; arranque 11 ms/frame, demo **28-29 ms** (~35 fps); GPU 12-16 ms a 504-720 líneas
+  (a 360 a veces 12 ms: parte no depende de la resolución, sin investigar). Límite = CPU.
+- `patches/0003-speed-async.patch` (view.c/h, dispatch.c/h, hle_waits.c, aica.c/h, arm7.c, rt_core.c):
+  - **Geometría asíncrona** (view.c): en render_started con GPU, `scene_draw` hace en el hilo máquina lo que lee
+    del chip (registros, tex_get, bg_plane, machine_frame) y `scene_tail` (strip_job, orden, gpu_export ->
+    nx_gpu_submit) va a un hilo propio en el **núcleo 2** (`va_*`). `va_wait()` al empezar el siguiente render
+    y en view_close/stats/picture/program_changed; `scene_open` no reutiliza `va_scene`; el `tex_flush` se
+    aplaza al siguiente render. Ajuste `async=0` = como antes. Pool: trabajadores a prioridad 0x2E.
+  - **nx_gpu_draw coge el paquete más antiguo** (FIFO): con async los frames llegan con retraso variable y
+    "el más nuevo" tiraba 2 de cada 3 en Eden. Un tercero sustituye al más viejo de dos (submit).
+  - **ARM7**: `fast_scan`, vueltas completas de los 3 barridos del driver (0xa14, 0x71dc/0x74c8, 0x9e4) en C,
+    con registros/flags/cuenta exactos (código comprobado palabra a palabra; la vuelta que sale y la que corta
+    el presupuesto, el intérprete). Eran ~62 % de sus instrucciones. `cond_ok` por tabla.
+  - **DSP de la AICA**: `dsp_plan` (vida del acumulador: pasos sin efectos y con acc no leído no se ejecutan;
+    VF4 usa 112 de 128) y pasos precompilados (`struct dop`). Solo cambia la estadística `saturated`.
+  - `rt_call`/`rt_jump`: caché directa de 4096 (dirección, tabla) -> rutina. `routine_holds` en hle_waits.
+  - **`aica_hash()`**: muestras generadas + RAM de sonido; `hash=1` lo da junto al de la máquina (que no
+    cubre el sonido). Referencia Eden sin backup: vb600 sound 3f0bb59f5e8b6d40, vb3600 6a905ef696feedbe,
+    vb6600 4185701aea9ee109.
+- Eden: hashes de máquina y sonido = referencia; imagen GPU idéntica píxel a píxel a la síncrona. Perfil del
+  hilo máquina (demo): geometría fuera (~27 %), ARM7 13,6 -> 9,5 %, rt_call 2,6 -> 0,8 %. Eden no sirve para
+  ms/frame absolutos (16-21 con el mismo código).
+- Ideas pendientes: el SH-4 traducido es ya ~50 % (probar -O2 en gen por la caché de instrucciones del A57,
+  solo medible en consola); render_started (tex_sum de cada textura cada render) ~1,8 %; memmove ~2 % sin
+  localizar; tiempo de GPU a 360 líneas.
+  Carpeta SD `Escritorio\vf4-nx-0.4.0-SD`, paquete `../vf4-nx-0.4.0.tar.gz`. Pendiente: consola.
+
 ## Después
 - M2 hecho (ver arriba). Falta: panorámico (`game_machine_wide`/`game_machine_cull`), volúmenes de
   la lista translúcida (upstream tampoco), framebuffer 1080p en dock.

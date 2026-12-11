@@ -15,8 +15,10 @@ translated to C on your PC from **your own** MAME `vf4tuned` set
 2. `git clone https://github.com/djanice1980/VF4-Final-Tuned-Rev-B-Recomp upstream && git -C upstream checkout $(cat UPSTREAM_COMMIT)`
 3. `sh tools/apply_patches.sh`
 4. `python3 -I tools/prepare.py --set /path/to/your/set`
-5. `make -j$(nproc) && make dist`
-6. Copy `dist/switch` to the root of the SD card and launch from the hbmenu in
+5. `bash tools/build_uam.sh`: the shader compiler with the Maxwell scheduling fixes (devkitPro's own uam
+   makes shaders the console's GPU fails on; `make UAM=/path/to/uam` takes another build of the fixed one)
+6. `make -j$(nproc) && make dist`
+7. Copy `dist/switch` to the root of the SD card and launch from the hbmenu in
    **title takeover** (hold R while opening a game): the game needs more memory than applet mode gives.
 
 ## Controls (by position, the PS2 layout)
@@ -46,7 +48,8 @@ Hold **−** alone for 3 s to show or hide the frames a second (top left). **L3 
 | `language` | `japanese` (default), `english` | the game's card and network messages in English (upstream's translation) |
 | `fps` | `0` (default), `1` | the frames a second shown from the start |
 | `profile` | `N` | sample the emulation thread from vertical blank N into `profile.txt` (`tools/profile.py`) |
-| `hash` | `0`, `1` | log a hash of the machine every 600 vertical blanks (to compare builds) |
+| `async` | `1` (default), `0` | the scene's geometry for the GPU made on a core of its own while the game runs on (`0`: on the game's thread, as before) |
+| `hash` | `0`, `1` | log a hash of the machine and one of the sound every 600 vertical blanks (to compare builds) |
 | `shot` | `N` | save the pictures of vertical blanks N to N+2 as PPM files |
 | `gpucheck` | `0`, `1` | check every GPU frame on the CPU first (out-of-range indices) and log what is wrong |
 | `gpustage` | `0`, `1` | draw the GPU scene in parts, one more every 60 frames (to find which part a console's GPU fails at) |

@@ -902,10 +902,13 @@ const DkImage *nx_gpu_draw(DkCmdBuf cmd, unsigned height, unsigned *w, unsigned 
     mutexLock(&lock);
     int r = -1;
     if (pk_nwait > 0) {
-        int got = pk_nwait - 1;          /* the newest; the ones before it are passed over */
-        stat_replaced += (unsigned)got;
-        r = pk_reading = pk_wait[got];
-        pk_nwait = 0;
+        /* the oldest: with the strips made on a thread of their own (view.c, patches/0003) a frame
+         * comes a varying time after its vertical blank, and two may fall within one of the
+         * screen's; the newest alone passed the other over and showed one twice. A third one
+         * replaces the older of two (nx_gpu_submit) */
+        r = pk_reading = pk_wait[0];
+        pk_wait[0] = pk_wait[1];
+        pk_nwait--;
     }
     mutexUnlock(&lock);
     if (r >= 0) {

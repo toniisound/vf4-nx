@@ -1,0 +1,746 @@
+--- a/runtime/machine/view.c
++++ b/runtime/machine/view.c
+@@ -188,6 +188,7 @@
+ /* vf4-nx: libnx puts every pthread on the process's default core (0); each
+  * worker goes to a core of its own, away from the machine's thread (core 1) */
+ extern unsigned svcSetThreadCoreMask(unsigned handle, int preferred_core, unsigned affinity_mask);
++extern unsigned svcSetThreadPriority(unsigned handle, unsigned priority);
+ #endif
+ 
+ static void *pool_main(void *arg)
+@@ -199,6 +200,9 @@
+         static int next_core;
+         int c = cores[__sync_fetch_and_add(&next_core, 1) % 2];
+         svcSetThreadCoreMask(0xFFFF8000u, c, 1u << c);
++        /* vf4-nx: below the main thread's 0x2C (core 0: the pictures to the screen), which an
++         * equal one would keep waiting until its items were done */
++        svcSetThreadPriority(0xFFFF8000u, 0x2E);
+     }
+ #endif
+     pthread_mutex_lock(&pool.mu);
+@@ -434,6 +438,8 @@
+ #define SCENES 12
+ static scene scenes[SCENES];
+ static scene *cur;                      /* the scene the arriving lists belong to */
++static scene *va_scene;                 /* vf4-nx: the scene the GPU's thread has (scene_open leaves it) */
++static void va_wait(void);
+ static estate es;                       /* its ELAN state */
+ 
+ static u32 bytes_lo, bytes_hi;          /* the game's vertex size tables */
+@@ -3211,16 +3217,16 @@
+     static u32 births;
+     scene *s = NULL;
+     for (int i = 0; i < SCENES && !s; i++)
+-        if (scenes[i].used && scenes[i].key == key)
++        if (scenes[i].used && scenes[i].key == key && &scenes[i] != va_scene)
+             s = &scenes[i];
+     for (int i = 0; i < SCENES && !s; i++)
+-        if (!scenes[i].used)
++        if (!scenes[i].used && &scenes[i] != va_scene)     /* vf4-nx: not the one the GPU's thread has */
+             s = &scenes[i];
+     if (!s) {
+         /* lists that were never rendered: the oldest goes */
+-        s = &scenes[0];
++        s = &scenes[0] != va_scene ? &scenes[0] : &scenes[1];
+         for (int i = 1; i < SCENES; i++)
+-            if (scenes[i].born < s->born)
++            if (scenes[i].born < s->born && &scenes[i] != va_scene)
+                 s = &scenes[i];
+     }
+     for (int k = 0; k < 3; k++)
+@@ -3582,6 +3588,7 @@
+ /* recomp (test mode): the other program runs now: its tables are elsewhere */
+ void view_program_changed(void)
+ {
++    va_wait();                          /* vf4-nx */
+     tables_done = 0;
+ }
+ 
+@@ -4221,7 +4228,7 @@
+     rt_mirror_fog[133] = tg.fog_on ? 1.0f : 0.0f;
+ }
+ 
+-static void gpu_export(scene *sc)
++static void gpu_export(scene *sc, const bgplane *bpp, u32 frame)
+ {
+     view_gpu_frame f;
+     memset(&f, 0, sizeof f);
+@@ -4313,9 +4320,8 @@
+             }
+         }
+     }
+-    bgplane bp;
+-    bg_plane(&bp);
+-    f.frame = machine_frame;
++    bgplane bp = *bpp;                  /* vf4-nx: taken at the render (scene_draw) */
++    f.frame = frame;
+     f.w = tg.w;
+     f.h = tg.h;
+     f.target = tg.to_texture ? gpu_tg_slot + 1 : 0;     /* recomp (section 78) */
+@@ -4672,6 +4678,88 @@
+     }
+ }
+ 
++/* ---- vf4-nx: a scene's strips to the GPU on a thread of its own ---- */
++
++static void scene_tail(scene *sc, int to_texture, int mo, int gpu, int draw_ox, int own_w, const bgplane *bp,
++                       u32 frame);
++
++typedef struct va_job {
++    scene *sc;
++    int to_texture, mo, draw_ox, own_w;
++    u32 frame;
++    bgplane bp;
++} va_job;
++
++static struct {
++    pthread_t th;
++    int made, off;                      /* off: on the machine's thread, as upstream */
++    pthread_mutex_t mu;
++    pthread_cond_t go, done;
++    int busy;                           /* a job given and not done */
++    va_job j;
++} va = { .mu = PTHREAD_MUTEX_INITIALIZER, .go = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER };
++
++static void *va_main(void *arg)
++{
++    (void)arg;
++#if defined(__SWITCH__)
++    svcSetThreadCoreMask(0xFFFF8000u, 2, 1u << 2);
++#endif
++    pthread_mutex_lock(&va.mu);
++    for (;;) {
++        while (!va.busy)
++            pthread_cond_wait(&va.go, &va.mu);
++        va_job j = va.j;
++        pthread_mutex_unlock(&va.mu);
++        scene_tail(j.sc, j.to_texture, j.mo, 1, j.draw_ox, j.own_w, &j.bp, j.frame);
++        pthread_mutex_lock(&va.mu);
++        va.busy = 0;
++        pthread_cond_broadcast(&va.done);
++    }
++    return NULL;
++}
++
++/* the job in hand done (the machine's thread, before anything of the view's that it reads) */
++static void va_wait(void)
++{
++    if (!va_scene)
++        return;
++    pthread_mutex_lock(&va.mu);
++    while (va.busy)
++        pthread_cond_wait(&va.done, &va.mu);
++    pthread_mutex_unlock(&va.mu);
++    va_scene = NULL;
++}
++
++static void va_start(const va_job *j)
++{
++#if defined(__SWITCH__)
++    if (!va.made && !va.off) {
++        va.made = 1;
++        if (pthread_create(&va.th, NULL, va_main, NULL))
++            va.off = 1;
++    }
++#else
++    va.off = 1;
++#endif
++    if (va.off) {
++        scene_tail(j->sc, j->to_texture, j->mo, 1, j->draw_ox, j->own_w, &j->bp, j->frame);
++        return;
++    }
++    va_scene = j->sc;
++    pthread_mutex_lock(&va.mu);
++    va.j = *j;
++    va.busy = 1;
++    pthread_cond_signal(&va.go);
++    pthread_mutex_unlock(&va.mu);
++}
++
++/* vf4-nx: 0 keeps the strips on the machine's thread (settings: async=0) */
++void view_host_async(int on)
++{
++    va.off = !on;
++}
++
+ static void scene_draw(scene *sc, int to_texture)
+ {
+     u32 xc = view_core_reg(0, 0x68), yc = view_core_reg(0, 0x6c), sof = view_core_reg(0, 0x60);
+@@ -4777,9 +4865,31 @@
+     sc->gl_on = gpu && __atomic_load_n(&gpu_lighting_on, __ATOMIC_RELAXED);
+     if (sc->gl_on)
+         GROW(sc->gl_rec, sc->gl_cap, (sc->jobs_n + 1) * VIEW_GPU_LIT_FLOATS);
+-    double t0 = now_seconds();
+     /* recomp (section 117): a frame to the screen for the host says where its vertices were */
+     int mo = gpu && !to_texture && __atomic_load_n(&mo_on, __ATOMIC_RELAXED);
++    if (gpu) {
++        /* vf4-nx: the rest reads only the scene's own copies, the textures decoded above and what is
++         * taken here from the chip (the background plane, the frame): on a thread of its own, while
++         * the machine runs on (va_wait before the next render or anything else of the view's) */
++        va_job j = { .sc = sc, .to_texture = to_texture, .mo = mo, .draw_ox = draw_ox, .own_w = own_w,
++                     .frame = machine_frame };
++        bg_plane(&j.bp);
++        va_start(&j);
++        return;
++    }
++    scene_tail(sc, to_texture, mo, gpu, draw_ox, own_w, NULL, 0);
++    if (to_texture) {
++        target_store(draw_ox);
++        if (draw_ox)
++            wide_tex_keep(own_w);       /* recomp (section 65) */
++    }
++}
++
++/* vf4-nx: scene_draw from the strips on (for the GPU: to gpu_submit) */
++static void scene_tail(scene *sc, int to_texture, int mo, int gpu, int draw_ox, int own_w, const bgplane *bp,
++                       u32 frame)
++{
++    double t0 = now_seconds();
+     if (mo)
+         motion_begin(sc);
+     pool_run(strip_job_item, (int)sc->jobs_n, sc);
+@@ -4811,26 +4921,26 @@
+         scene_shift(sc, draw_ox, own_w);
+     double t1 = now_seconds();
+     if (gpu) {
+-        gpu_export(sc);
++        gpu_export(sc, bp, frame);
+         if (mo)
+             motion_end(sc);
+         raster_seconds += now_seconds() - t1;
+         tl_seconds += t1 - t0;
+         return;
+     }
++    (void)to_texture;
+     pool_run(band_item, BANDS, sc);
+     raster_seconds += now_seconds() - t1;
+     tl_seconds += t1 - t0;
+-    if (to_texture) {
+-        target_store(draw_ox);
+-        if (draw_ox)
+-            wide_tex_keep(own_w);       /* recomp (section 65) */
+-    }
+ }
+ 
+ /* "start render": the scene whose object lists the registers name is drawn */
+ static void render_started(void)
+ {
++    va_wait();                          /* vf4-nx: the last scene sent to the GPU, and then (as upstream did
++                                         * after it) the textures let go when there are many */
++    if (tex_used >= TEX_SLOTS / 2)
++        tex_flush();
+     double t0 = now_seconds();
+     int to_texture = view_core_reg(0, 0x60) >> 24 & 1;
+     scene *s = scene_of_render();
+@@ -4891,8 +5001,9 @@
+         t0 = now_seconds();
+     }
+     draw_seconds += now_seconds() - t0;
+-    if (tex_used >= TEX_SLOTS / 2)
+-        tex_flush();                    /* nothing holds a texture between two renders */
++    if (!va_scene && tex_used >= TEX_SLOTS / 2)
++        tex_flush();                    /* nothing holds a texture between two renders (vf4-nx: unless the
++                                         * GPU's thread has this one's: the next render then) */
+ }
+ 
+ void view_list_segment(sh4 *c, u32 addr, u32 len)
+@@ -5075,6 +5186,7 @@
+  * after it, when the view has drawn that texture too) */
+ void view_picture(const char *path)
+ {
++    va_wait();                          /* vf4-nx */
+     view_start();
+     if (!every)
+         every = 1;
+@@ -5085,6 +5197,7 @@
+ 
+ void view_close(void)
+ {
++    va_wait();                          /* vf4-nx */
+     if (pipe_f) {
+         pclose(pipe_f);
+         pipe_f = NULL;
+@@ -5093,6 +5206,7 @@
+ 
+ void view_stats(FILE *f)
+ {
++    va_wait();                          /* vf4-nx */
+     if (!fb)
+         return;
+     fprintf(f, "  view: %u frames rendered by the game, %u drawn (%.1f ms each: %.1f transform and light, %.1f "
+--- a/runtime/machine/view.h
++++ b/runtime/machine/view.h
+@@ -40,6 +40,7 @@
+  * passes into textures the game makes for them (section 78). Any thread,
+  * at any time. */
+ void view_host_every(int n);
++void view_host_async(int on);          /* vf4-nx: the strips to the GPU on a thread of their own (1, default) */
+ 
+ /* recomp: rollback's re-run frames (docs/design.md section 56) were shown
+  * the first time. VIEW_RERUN: a screen's lists are not taken and no screen
+--- a/runtime/machine/dispatch.c
++++ b/runtime/machine/dispatch.c
+@@ -163,6 +163,16 @@
+     return &routines[lo];
+ }
+ 
++/* vf4-nx: routine_containing(addr) == r, without the search where r is not the last routine */
++int routine_holds(const routine *r, u32 addr)
++{
++    long i = r ? r - routines : -1;
++    if (i < 0 || i >= routine_count - 1 || routines[i + 1].addr <= r->addr)
++        return routine_containing(addr) == r;
++    u32 a = addr & 0x1fffffffu;
++    return a >= r->addr && a < routines[i + 1].addr && a < IMAGE_BASE + disp_slots * 2;
++}
++
+ uint32_t global_addr(const char *name)
+ {
+     u32 a;
+--- a/runtime/machine/dispatch.h
++++ b/runtime/machine/dispatch.h
+@@ -63,6 +63,7 @@
+ routine *routine_by_name(const char *name);
+ routine *routine_at(u32 addr);          /* exact entry */
+ routine *routine_containing(u32 addr);  /* the routine an address lies in */
++int routine_holds(const routine *r, u32 addr);  /* vf4-nx: routine_containing(addr) == r, fast */
+ /* "name+0x12" (or the address when outside the image), in a static buffer ring */
+ const char *addr_text(u32 addr);
+ static inline u32 disp_slot(u32 addr) { return ((addr & 0x1fffffffu) - 0x0c020000u) >> 1; }
+--- a/runtime/machine/hle_waits.c
++++ b/runtime/machine/hle_waits.c
+@@ -27,7 +27,7 @@
+ static void hook_stopwatch(sh4 *c, routine *r)
+ {
+     (void)r;
+-    if (r_render_done_wait && routine_containing(c->pr) == r_render_done_wait)
++    if (r_render_done_wait && routine_holds(r_render_done_wait, c->pr))       /* vf4-nx: no search */
+         machine_idle_skip(c);
+ }
+ 
+@@ -36,7 +36,7 @@
+ static void hook_fbusy(sh4 *c, routine *r)
+ {
+     (void)r;
+-    if (r_dimm_fclose && routine_containing(c->pr) == r_dimm_fclose)
++    if (r_dimm_fclose && routine_holds(r_dimm_fclose, c->pr))                 /* vf4-nx */
+         machine_idle_skip(c);
+ }
+ 
+--- a/runtime/sound/aica.c
++++ b/runtime/sound/aica.c
+@@ -67,7 +67,27 @@
+     u32 dec;                    /* MDEC_CT: down by one each sample */
+     u64 saturated;              /* SHIFT 0/1 results that hit the 24-bit limit */
+     u32 peak;                   /* the largest output seen */
++    /* vf4-nx: the steps that change something (dsp_plan), in order, each in a short form for dsp_sample;
++     * made again when the program changes */
++    struct dop {
++        const s32 *in;                  /* INPUTS: a MEMS, this sample's MIXS times 16, or 0 (EXTS) */
++        u8 step, shift, ysel, flags;
++        u8 tra, twa, iwa, ewa;
++    } todo[128];
++    u32 todo_n;
++    int plan_dirty;
++    s32 mixs16[16];                     /* vf4-nx: the MIXS INPUTS read, times 16 */
++    s32 zero;
+ } dsp;
++/* struct dop flags */
++#define DOP_IWT 1u
++#define DOP_YRL 2u
++#define DOP_TWT 4u
++#define DOP_REST 8u                     /* FRCL, ADRL, MRD, MWT or EWT: the step as written */
++#define DOP_XIN 16u                     /* X is the input (XSEL) */
++#define DOP_BACC 32u                    /* B is the accumulator (BSEL, not ZERO) */
++#define DOP_BTEMP 64u                   /* B is TEMP (not BSEL, not ZERO) */
++#define DOP_NEGB 128u
+ 
+ typedef struct aica {
+     u16 reg[0x8000 / 4];
+@@ -90,6 +110,7 @@
+ 
+ static aica st;
+ static u8 *ram;
++static u64 audio_hash = 0xcbf29ce484222325ull;     /* vf4-nx: every sample made, for aica_hash */
+ 
+ /* the audio buffer (not machine state: snapshots leave it) */
+ #define AUDIO_FRAMES 65536u
+@@ -467,6 +488,59 @@
+     p->negb = (u8)(v >> 18) & 1; p->zero = (u8)(v >> 17) & 1; p->bsel = (u8)(v >> 16) & 1;
+     p->nofl = (u8)(v >> 15) & 1; p->masa = (u8)(v >> 9) & 0x3f; p->adreb = (u8)(v >> 8) & 1;
+     p->nxadr = (u8)(v >> 7) & 1;
++    st.d.plan_dirty = 1;        /* vf4-nx */
++}
++
++/* vf4-nx: which steps can be left out without a bit of difference. A step stores nothing of its own
++ * when it writes none of TEMP, MEMS, FRC, ADRS, Y_REG, the ring buffer or an output; all it leaves is
++ * its accumulator. That accumulator is read by the next step only (the one after step 127 being the
++ * next sample's step 0): as SHIFTED, by a step that stores it, or as B (BSEL, not ZERO), when that
++ * step's own accumulator is read in turn. A step that stores nothing and whose accumulator nobody
++ * reads changes nothing: it is not run (only the count of saturated results, a statistic, can
++ * differ). Many programs have unused steps (all zero: X TEMP times Y FRC into an accumulator never
++ * read) */
++static void dsp_plan(dsp *d)
++{
++    u8 stores[128], live[129];
++    for (u32 k = 0; k < 128; k++) {
++        const dstep *p = &d->prog[k];
++        stores[k] = p->iwt | p->yrl | p->twt | p->frcl | p->adrl | p->mrd | p->mwt | p->ewt;
++    }
++    /* live[k]: step k's accumulator is read. Backwards, round the loop until nothing changes */
++    memset(live, 0, sizeof live);
++    for (int changed = 1; changed;) {
++        changed = 0;
++        for (int k = 127; k >= 0; k--) {
++            const dstep *n = &d->prog[(k + 1) & 127];
++            u32 nk = (u32)(k + 1) & 127;
++            int uses_shifted = n->twt | n->frcl | (n->adrl && n->shift == 3) | n->mwt | n->ewt;
++            int l = uses_shifted || (!n->zero && n->bsel && live[nk]);
++            if (l && !live[k]) {
++                live[k] = 1;
++                changed = 1;
++            }
++        }
++    }
++    d->todo_n = 0;
++    for (u32 k = 0; k < 128; k++) {
++        if (!stores[k] && !live[k])
++            continue;
++        const dstep *p = &d->prog[k];
++        struct dop *o = &d->todo[d->todo_n++];
++        o->in = p->ira < 0x20 ? &d->mems[p->ira] : p->ira < 0x30 ? &d->mixs16[p->ira - 0x20] : &d->zero;
++        o->step = (u8)k;
++        o->shift = p->shift;
++        o->ysel = p->ysel;
++        o->tra = p->tra;
++        o->twa = p->twa;
++        o->iwa = p->iwa;
++        o->ewa = p->ewa;
++        o->flags = (u8)((p->iwt ? DOP_IWT : 0) | (p->yrl ? DOP_YRL : 0) | (p->twt ? DOP_TWT : 0) |
++                        (p->frcl | p->adrl | p->mrd | p->mwt | p->ewt ? DOP_REST : 0) | (p->xsel ? DOP_XIN : 0) |
++                        (!p->zero && p->bsel ? DOP_BACC : 0) | (!p->zero && !p->bsel ? DOP_BTEMP : 0) |
++                        (p->negb ? DOP_NEGB : 0));
++    }
++    d->plan_dirty = 0;
+ }
+ 
+ static void dsp_sample(void)
+@@ -476,36 +550,45 @@
+     s32 acc = d->acc;
+     for (u32 i = 0; i < 16; i++)
+         d->mixs[i] = d->mixs[i] > 0x7ffff ? 0x7ffff : d->mixs[i] < -0x80000 ? -0x80000 : d->mixs[i];
+-    for (u32 step = 0; step < 128; step++) {
+-        const dstep *p = &d->prog[step];
+-        s32 in = p->ira < 0x20 ? d->mems[p->ira] : p->ira < 0x30 ? d->mixs[p->ira - 0x20] * 16 : 0;    /* EXTS: nothing */
++    if (d->plan_dirty)
++        dsp_plan(d);
++    for (u32 i = 0; i < 16; i++)
++        d->mixs16[i] = d->mixs[i] * 16;
++    d->zero = 0;
++    for (u32 ti = 0; ti < d->todo_n; ti++) {        /* vf4-nx: the steps that change something (dsp_plan) */
++        const struct dop *o = &d->todo[ti];
++        u32 step = o->step, f = o->flags;
++        s32 in = *o->in;
+         s32 shifted;
+-        switch (p->shift) {
++        switch (o->shift) {
+         case 0: shifted = clamp24(acc, &d->saturated); break;
+         case 1: shifted = clamp24(acc * 2, &d->saturated); break;
+         case 2: shifted = sx(acc * 2, 24); break;
+         default: shifted = sx(acc, 24); break;
+         }
+-        if (p->iwt)
+-            d->mems[p->iwa] = d->memval[step & 1];
++        if (f & DOP_IWT)
++            d->mems[o->iwa] = d->memval[step & 1];
+ 
+-        s32 t = d->temp[(p->tra + d->dec) & 127];
+-        s32 b = p->zero ? 0 : p->bsel ? acc : t;
+-        if (p->negb)
++        s32 t = d->temp[(o->tra + d->dec) & 127];
++        s32 b = (f & DOP_BACC) ? acc : (f & DOP_BTEMP) ? t : 0;
++        if (f & DOP_NEGB)
+             b = -b;
+-        s32 x = p->xsel ? in : t, y;
+-        switch (p->ysel) {
++        s32 x = (f & DOP_XIN) ? in : t, y;
++        switch (o->ysel) {
+         case 0: y = sx((s32)d->frc, 13); break;
+         case 1: y = (s16)R(0x3000 + 4 * step) >> 3; break;
+         case 2: y = sx((s32)(d->yreg >> 11), 13); break;
+         default: y = (s32)((d->yreg >> 4) & 0xfff); break;
+         }
+-        if (p->yrl)
++        if (f & DOP_YRL)
+             d->yreg = (u32)in & 0xffffff;
+         acc = sx((s32)(((s64)x * y) >> 12) + b, 26);
+ 
+-        if (p->twt)
+-            d->temp[(p->twa + d->dec) & 127] = shifted;
++        if (f & DOP_TWT)
++            d->temp[(o->twa + d->dec) & 127] = shifted;
++        if (!(f & DOP_REST))
++            continue;
++        const dstep *p = &d->prog[step];
+         if (p->frcl)
+             d->frc = p->shift == 3 ? (u32)shifted & 0xfff : ((u32)shifted >> 11) & 0x1fff;
+         if (p->adrl)
+@@ -728,6 +811,7 @@
+ void aica_init(uint8_t *sound_ram, unsigned arm_budget)
+ {
+     memset(&st, 0, sizeof st);
++    st.d.plan_dirty = 1;        /* vf4-nx */
+     ram = sound_ram;
+     st.budget = arm_budget ? arm_budget : 128;
+     R(0x2c00) = 1;                                      /* the ARM held in reset */
+@@ -791,6 +875,7 @@
+         if (r > 32767) r = 32767;
+         if (r < -32768) r = -32768;
+         st.samples++;
++        audio_hash = (audio_hash ^ ((u32)(u16)l | (u32)(u16)r << 16)) * 0x100000001b3ull;     /* vf4-nx */
+         if (audio_drop) {
+             audio_dropped++;
+             continue;
+@@ -856,6 +941,20 @@
+     return &st;
+ }
+ 
++/* vf4-nx: the samples made so far and sound RAM, hashed: two builds that run the sound the same give the
++ * same number (the machine's hash, game_machine_hash, has main RAM and the SH-4 only) */
++unsigned long long aica_hash(void)
++{
++    const u64 m = 0x100000001b3ull;
++    u64 h = audio_hash;
++    for (u32 i = 0; i < AICA_RAM_SIZE; i += 8) {
++        u64 w;
++        memcpy(&w, ram + i, 8);
++        h = (h ^ w) * m;
++    }
++    return h;
++}
++
+ void aica_stats(FILE *f)
+ {
+     int on = 0;
+--- a/runtime/sound/aica.h
++++ b/runtime/sound/aica.h
+@@ -54,5 +54,6 @@
+ void *aica_state(unsigned *size);
+ 
+ void aica_stats(FILE *f);
++unsigned long long aica_hash(void);    /* vf4-nx: the samples made and sound RAM, hashed */
+ 
+ #endif
+--- a/runtime/sound/arm7.c
++++ b/runtime/sound/arm7.c
+@@ -164,27 +164,13 @@
+ 
+ /* ---- the barrel shifter ---- */
+ 
++/* vf4-nx: a table, bit NZCV of row cond (the switch it replaces was one of the interpreter's two
++ * worst branches); the same answers, 0xf never */
++static const uint16_t cond_tab[16] = { 0xf0f0, 0x0f0f, 0xcccc, 0x3333, 0xff00, 0x00ff, 0xaaaa, 0x5555, 0x0c0c, 0xf3f3, 0xaa55, 0x55aa, 0x0a05, 0xf5fa, 0xffff, 0x0000 };
++
+ static inline int cond_ok(u32 cpsr, u32 cond)
+ {
+-    int n = !!(cpsr & F_N), z = !!(cpsr & F_Z), c = !!(cpsr & F_C), v = !!(cpsr & F_V);
+-    switch (cond) {
+-    case 0x0: return z;
+-    case 0x1: return !z;
+-    case 0x2: return c;
+-    case 0x3: return !c;
+-    case 0x4: return n;
+-    case 0x5: return !n;
+-    case 0x6: return v;
+-    case 0x7: return !v;
+-    case 0x8: return c && !z;
+-    case 0x9: return !c || z;
+-    case 0xa: return n == v;
+-    case 0xb: return n != v;
+-    case 0xc: return !z && n == v;
+-    case 0xd: return z || n != v;
+-    case 0xe: return 1;
+-    default: return 0;          /* 0xf: never, on the ARM7 */
+-    }
++    return (cond_tab[cond] >> (cpsr >> 28)) & 1;
+ }
+ 
+ /* operand 2 of a data-processing instruction (bit 25 clear), with its carry out */
+@@ -522,15 +508,131 @@
+     }
+ }
+ 
++/* vf4-nx: the driver's three scans of its tables, which are most of what it runs (its main loop polls
++ * without waiting): whole turns of each loop that does not leave, at once, with the very registers,
++ * flags and count of instructions the instructions one by one would leave. Within one arm7_run nothing
++ * but the ARM changes sound RAM or the FIQ input, and these loops store nothing, so a turn depends on
++ * what it reads alone. The turn that leaves, and one the budget cuts, are the interpreter's. The code
++ * is checked word for word each time (another driver, or none yet, runs as before). */
++static int code_is(u32 at, const u32 *w, int n)
++{
++    for (int i = 0; i < n; i++)
++        if (rd32(at + 4u * (u32)i) != w[i])
++            return 0;
++    return 1;
++}
++
++static inline u32 sub_flags(u32 cpsr, u32 a, u32 b)
++{
++    u32 r = a - b;
++    cpsr &= ~(F_N | F_Z | F_C | F_V);
++    return cpsr | (r & F_N) | (r ? 0 : F_Z) | (a >= b ? F_C : 0) | ((((a ^ b) & (a ^ r)) >> 31) ? F_V : 0);
++}
++
++static u32 fast_scan(arm7 *s, u32 pc, u32 n)
++{
++    /* A, 0xa14: ldrb r0,[r10]; tst r0,#0x80; bne out; add r10,r10,#0x40; add r9,r9,#1; cmp r9,#0x40;
++     * bne 0xa14 (7 a turn) */
++    static const u32 a[7] = { 0xe5da0000u, 0xe3100080u, 0x1a000008u, 0xe28aa040u, 0xe2899001u, 0xe3590040u,
++                              0x1afffff8u };
++    /* B, 0x71dc: ldrb r3,[r8]; movs r3,r3; beq 0x74c8 ... 0x74c8: add r8,r8,#0x30; subs r9,r9,#1;
++     * bne 0x71dc (6 a turn) */
++    static const u32 b1[3] = { 0xe5d83000u, 0xe1b03003u, 0x0a0000b7u };
++    static const u32 b2[3] = { 0xe2888030u, 0xe2599001u, 0x1affff41u };
++    /* C, 0x9e4: add r8,r8,#0x60; cmp r8,r4; moveq r0,#0; beq out; ldrb r0,[r8]; tst r0,#0x80;
++     * beq 0x9e4 (7 a turn) */
++    static const u32 c[7] = { 0xe2888060u, 0xe1580004u, 0x03a00000u, 0x0a000003u, 0xe5d80000u, 0xe3100080u,
++                              0x0afffff8u };
++    u32 turns = 0;
++    if (pc == 0xa14u) {
++        if (!code_is(pc, a, 7))
++            return 0;
++        u32 r0 = s->r[0], r9 = s->r[9], r10 = s->r[10];
++        while (n - 7 * turns >= 7 && r10 < 0x00800000u) {
++            u32 v = ram[r10 & ram_mask];
++            if ((v & 0x80) || r9 + 1 == 0x40)
++                break;
++            r0 = v;
++            r10 += 0x40;
++            r9++;
++            turns++;
++        }
++        if (!turns)
++            return 0;
++        s->r[0] = r0;
++        s->r[9] = r9;
++        s->r[10] = r10;
++        s->cpsr = sub_flags(s->cpsr, r9, 0x40);
++        s->insns += 7ull * turns;
++        return 7 * turns;
++    }
++    if (pc == 0x71dcu) {
++        if (!code_is(pc, b1, 3) || !code_is(0x74c8u, b2, 3))
++            return 0;
++        u32 r8 = s->r[8], r9 = s->r[9];
++        while (n - 6 * turns >= 6 && r8 < 0x00800000u) {
++            if (ram[r8 & ram_mask] || r9 - 1 == 0)
++                break;
++            r8 += 0x30;
++            r9--;
++            turns++;
++        }
++        if (!turns)
++            return 0;
++        s->r[3] = 0;
++        s->r[8] = r8;
++        s->r[9] = r9;
++        s->cpsr = sub_flags(s->cpsr, r9 + 1, 1);
++        s->insns += 6ull * turns;
++        return 6 * turns;
++    }
++    if (pc == 0x9e4u) {
++        if (!code_is(pc, c, 7))
++            return 0;
++        u32 r0 = s->r[0], r8 = s->r[8], r4 = s->r[4];
++        while (n - 7 * turns >= 7) {
++            u32 t = r8 + 0x60;
++            if (t == r4 || t >= 0x00800000u)
++                break;
++            u32 v = ram[t & ram_mask];
++            if (v & 0x80)
++                break;
++            r8 = t;
++            r0 = v;
++            turns++;
++        }
++        if (!turns)
++            return 0;
++        s->r[0] = r0;
++        s->r[8] = r8;
++        /* the cmp's carry and overflow; the tst's N (0) and Z (1) */
++        u32 f = sub_flags(s->cpsr, r8, r4);
++        s->cpsr = (f & ~(F_N | F_Z)) | F_Z;
++        s->insns += 7ull * turns;
++        return 7 * turns;
++    }
++    return 0;
++}
++
+ void arm7_run(arm7 *s, uint32_t n)
+ {
+-    while (n--) {
++    while (n) {
+         if (s->fiq && !(s->cpsr & F_F)) {
+             /* r14_fiq: the next instruction + 4, so that "subs pc, lr, #4" returns to it */
+             exception(s, M_FIQ, 0x1c, s->r[15] + 4, F_I | F_F);
+             s->insns++;
++            n--;
+             continue;
+         }
++        u32 pc = s->r[15];
++        if (n >= 6 && (pc == 0xa14u || pc == 0x71dcu || pc == 0x9e4u)) {     /* vf4-nx */
++            u32 used = fast_scan(s, pc, n);
++            if (used) {
++                n -= used;
++                continue;
++            }
++        }
+         step(s);
++        n--;
+     }
+ }
+--- a/runtime/cpu/rt_core.c
++++ b/runtime/cpu/rt_core.c
+@@ -33,9 +33,32 @@
+ /* A target through P1 or P2 (the cache routines run themselves uncached)
+  * is the host's too: the code there sees its own PC in that region (in PR,
+  * in mova), which the translation, made for P0, does not reproduce. */
++/* vf4-nx: the routines calls and jumps found last, by address (a search of thousands for each was
++ * a few per cent of the machine's time on the Switch). Keyed by the table too: the test program has
++ * its own (rt_native.c) */
++#define RT_CACHE 4096u
++static struct {
++    u32 addr;
++    const rt_routine *table, *r;
++} rt_cache[RT_CACHE];
++
++static inline const rt_routine *rt_lookup(u32 target)
++{
++    u32 h = ((target >> 1) ^ (target >> 13)) & (RT_CACHE - 1);
++    if (rt_cache[h].addr == target && rt_cache[h].table == rt_table && rt_cache[h].r)
++        return rt_cache[h].r;
++    const rt_routine *r = rt_find(rt_table, rt_table_count, target);
++    if (r) {
++        rt_cache[h].addr = target;
++        rt_cache[h].table = rt_table;
++        rt_cache[h].r = r;
++    }
++    return r;
++}
++
+ void rt_call(sh4 *c, u32 target, u32 from)
+ {
+-    const rt_routine *r = canon(target) == target ? rt_find(rt_table, rt_table_count, target) : NULL;
++    const rt_routine *r = canon(target) == target ? rt_lookup(target) : NULL;
+     if (RT_UNLIKELY(r == NULL)) {
+         rt_host_outside(c, target, from, 1);
+         return;
+@@ -47,7 +70,7 @@
+ {
+     /* a jump to the start of a routine is a tail call: the routine returns
+      * to whatever called this one, through c->pr */
+-    const rt_routine *r = canon(target) == target ? rt_find(rt_table, rt_table_count, target) : NULL;
++    const rt_routine *r = canon(target) == target ? rt_lookup(target) : NULL;
+     if (RT_UNLIKELY(r == NULL)) {
+         rt_host_outside(c, target, from, 0);
+         return;

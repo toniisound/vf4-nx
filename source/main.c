@@ -31,6 +31,8 @@
  *                                      profile=N  the machine's thread sampled into
  *                                               profile.txt (tools/profile.py) from
  *                                               vertical blank N on (1: all)
+ *                                      async=0  the scene's strips to the GPU on the
+ *                                               machine's thread (1: on core 2, alongside)
  *                                      hash=1  the machine's RAM and CPU hashed into the
  *                                               log every 600 vertical blanks (to compare
  *                                               two builds: the run is the same each time)
@@ -61,6 +63,9 @@
 #include "nx_menu.h"
 #include "nx_prof.h"
 #include "nx_video.h"
+
+void view_host_async(int on);            /* upstream/runtime/machine/view.c (patches/0003) */
+unsigned long long aica_hash(void);      /* upstream/runtime/sound/aica.c (patches/0003) */
 
 #define DIR_ROOT "sdmc:/switch/vf4-nx"
 #define DIMM_PATH DIR_ROOT "/data/VF41_S.BIN"
@@ -147,6 +152,7 @@ static unsigned char *backup_read(void)
 
 /*--- the settings ---------------------------------------------------------------*/
 
+static int set_async = 1;               /* settings.txt's async */
 static int set_profile, set_hash, set_cpu_picture, set_cpu_lights, set_english, set_detail_low;
 static unsigned set_height;              /* resolution: 0 dynamic, else the height held */
 static unsigned set_shot;
@@ -175,6 +181,8 @@ static void settings_read(void)
             set_shot = v > 0 ? (unsigned)v : 0;
         else if (sscanf(line, " hash = %d", &v) == 1)
             set_hash = v != 0;
+        else if (sscanf(line, " async = %d", &v) == 1)
+            set_async = v != 0;
         else if (sscanf(line, " language = %15s", word) == 1)
             set_english = !strcmp(word, "english");
         else if (sscanf(line, " detail = %15s", word) == 1)
@@ -367,7 +375,7 @@ static void on_frame(unsigned frame, const unsigned char *rgb, int w, int bootin
     if (set_profile && frame == (unsigned)set_profile)
         nx_prof_enable();
     if (set_hash && frame % STATS_EVERY == 0)
-        printf("vf4-nx: vblank %u: hash %016llx\n", frame, game_machine_hash());
+        printf("vf4-nx: vblank %u: hash %016llx, sound %016llx\n", frame, game_machine_hash(), aica_hash());
 
     /* a blank backup: the game has just made its settings record with the
      * network on; it goes off in it and the board starts again, once (as
@@ -401,6 +409,9 @@ static void machine_main(void *arg)
     if (!set_cpu_picture) {
         game_machine_gpu(nx_gpu_submit);
         game_machine_lighting(!set_cpu_lights);
+        view_host_async(set_async);
+        if (!set_async)
+            printf("vf4-nx: settings: the strips to the GPU on the machine's thread (async=0)\n");
     }
     if (game_machine_init(NULL, DIMM_PATH, KEY_PATH, 1, on_frame)) {
         printf("vf4-nx: the machine could not start (%s, %s)\n", DIMM_PATH, KEY_PATH);

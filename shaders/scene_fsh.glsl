@@ -81,7 +81,11 @@ vec4 texel(uint at, int w, int x, int y)
 
 uint fog_step(uint i)
 {
-    return fu.fog[i >> 2][i & 3u];
+    // vf4-nx: not fu.fog[i >> 2][i & 3u]: uam rounds that load's address down to the vec4 (an
+    // "and -16"), so every step read its vector's x. The whole vector and a choice of its part instead
+    uvec4 q = fu.fog[i >> 2];
+    uint k = i & 3u;
+    return k == 0u ? q.x : k == 1u ? q.y : k == 2u ? q.z : q.w;
 }
 
 float fog_at(float z)

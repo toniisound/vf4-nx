@@ -14,7 +14,7 @@ include $(DEVKITPRO)/devkitA64/base_tools
 
 APP_TITLE   := VF4 Final Tuned NX
 APP_AUTHOR  := Toniisound
-APP_VERSION := 0.3.1
+APP_VERSION := 0.4.0
 TARGET      := vf4-nx
 
 UP     := upstream/runtime
@@ -25,7 +25,13 @@ TABLES := $(BUILD)/tables
 
 LIBNX   := $(DEVKITPRO)/libnx
 PORTLIBS := $(DEVKITPRO)/portlibs/switch
-UAM     := $(DEVKITPRO)/tools/bin/uam
+# The shader compiler: uam with renut's Maxwell scheduling fixes (tools/build_uam.sh builds it into
+# build/uam/b/uam; UAM=... names another). devkitPro's own pairs instructions for dual issue, and the
+# console's GPU then reads stale registers (scene_fsh: a channel error at the first scene drawn)
+UAM     ?= $(firstword $(wildcard $(BUILD)/uam/b/uam) $(DEVKITPRO)/tools/bin/uam)
+ifeq ($(UAM),$(DEVKITPRO)/tools/bin/uam)
+$(warning devkitPro's uam: its shaders fail on the console; run tools/build_uam.sh or give UAM=)
+endif
 ELF2NRO := $(DEVKITPRO)/tools/bin/elf2nro
 NACPTOOL := $(DEVKITPRO)/tools/bin/nacptool
 
@@ -80,11 +86,11 @@ $(foreach s,$(MACHINE_SRC) $(HOSTUP_SRC),$(eval $(call compile,$(s),$(COMMON) $(
 $(foreach s,$(TABLE_SRC),$(eval $(call compile,$(s),$(COMMON) $(MACHINE_INC) -Wno-unused-parameter -O0 -g0)))
 $(foreach s,$(NX_SRC),$(eval $(call compile,$(s),$(COMMON) $(MACHINE_INC) -I$(UP)/host -Isource)))
 
-romfs/shaders/%_vsh.dksh: shaders/%_vsh.glsl
+romfs/shaders/%_vsh.dksh: shaders/%_vsh.glsl $(UAM)
 	@mkdir -p romfs/shaders
 	@echo UAM $<
 	@$(UAM) -s vert -o $@ $<
-romfs/shaders/%_fsh.dksh: shaders/%_fsh.glsl
+romfs/shaders/%_fsh.dksh: shaders/%_fsh.glsl $(UAM)
 	@mkdir -p romfs/shaders
 	@echo UAM $<
 	@$(UAM) -s frag -o $@ $<
